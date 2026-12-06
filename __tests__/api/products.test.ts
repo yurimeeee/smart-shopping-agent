@@ -1,18 +1,11 @@
 /** @jest-environment node */
-// Mock @google/genai before importing the route
-const mockGenerateContent = jest.fn();
-jest.mock('@google/genai', () => ({
-  GoogleGenAI: jest.fn().mockImplementation(() => ({
-    models: { generateContent: mockGenerateContent },
-  })),
-  Type: {
-    ARRAY: 'ARRAY',
-    OBJECT: 'OBJECT',
-    STRING: 'STRING',
-    INTEGER: 'INTEGER',
-    NUMBER: 'NUMBER',
-    BOOLEAN: 'BOOLEAN',
-  },
+// Mock the Anthropic client before importing the route
+const mockParse = jest.fn();
+jest.mock('@/lib/anthropic', () => ({
+  ...jest.requireActual('@/lib/anthropic'),
+  createAnthropicClient: jest.fn(() =>
+    process.env.ANTHROPIC_API_KEY ? { messages: { parse: mockParse } } : null,
+  ),
 }));
 
 // Mock taste-context
@@ -56,8 +49,8 @@ describe('POST /api/products', () => {
     process.env = { ...originalEnv };
     process.env.NAVER_CLIENT_ID = 'test-naver-id';
     process.env.NAVER_CLIENT_SECRET = 'test-naver-secret';
-    process.env.GEMINI_API_KEY = 'test-gemini-key';
-    mockGenerateContent.mockReset();
+    process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
+    mockParse.mockReset();
   });
 
   afterEach(() => {
@@ -65,8 +58,8 @@ describe('POST /api/products', () => {
     jest.restoreAllMocks();
   });
 
-  it('returns 500 when no geminiKey and no naverItems', async () => {
-    delete process.env.GEMINI_API_KEY;
+  it('returns 500 when no API key and no naverItems', async () => {
+    delete process.env.ANTHROPIC_API_KEY;
     delete process.env.NAVER_CLIENT_ID;
     delete process.env.NAVER_CLIENT_SECRET;
     jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([]));
@@ -74,8 +67,8 @@ describe('POST /api/products', () => {
     expect(res.status).toBe(500);
   });
 
-  it('returns Naver fallback when no geminiKey but naverItems exist', async () => {
-    delete process.env.GEMINI_API_KEY;
+  it('returns Naver fallback when no API key but naverItems exist', async () => {
+    delete process.env.ANTHROPIC_API_KEY;
     jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([NAVER_ITEM]));
     const res = await POST(makePostRequest({ query: '노트북' }));
     expect(res.status).toBe(200);
@@ -84,9 +77,9 @@ describe('POST /api/products', () => {
     expect(data.products[0].name).toBe('노트북 추천');
   });
 
-  it('returns Naver fallback when Gemini throws and naverItems available', async () => {
+  it('returns Naver fallback when Claude throws and naverItems available', async () => {
     jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([NAVER_ITEM]));
-    mockGenerateContent.mockRejectedValue(new Error('Gemini API error'));
+    mockParse.mockRejectedValue(new Error('Claude API error'));
     const res = await POST(makePostRequest({ query: '노트북' }));
     expect(res.status).toBe(200);
     const data = await res.json();
@@ -94,17 +87,17 @@ describe('POST /api/products', () => {
     expect(data.reviewSummary.oneLineSummary).toContain('네이버');
   });
 
-  it('returns 500 when Gemini throws and no naverItems', async () => {
+  it('returns 500 when Claude throws and no naverItems', async () => {
     jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([]));
-    mockGenerateContent.mockRejectedValue(new Error('Gemini API error'));
+    mockParse.mockRejectedValue(new Error('Claude API error'));
     const res = await POST(makePostRequest({ query: '노트북' }));
     expect(res.status).toBe(500);
   });
 
-  it('merges Gemini analysis with Naver products on success', async () => {
+  it('merges Claude analysis with Naver products on success', async () => {
     jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([NAVER_ITEM]));
 
-    const geminiAnalysis = {
+    const analysis = {
       title: 'Samsung 노트북 비교',
       productAnalyses: [
         {
@@ -129,7 +122,7 @@ describe('POST /api/products', () => {
       },
     };
 
-    mockGenerateContent.mockResolvedValue({ text: JSON.stringify(geminiAnalysis) });
+    mockParse.mockResolvedValue({ stop_reason: 'end_turn', parsed_output: analysis });
 
     const res = await POST(makePostRequest({ query: '노트북' }));
     expect(res.status).toBe(200);
@@ -138,5 +131,48 @@ describe('POST /api/products', () => {
     expect(data.products[0].rating).toBe(4.5);
     expect(data.products[0].aiScore).toBe(88);
     expect(data.products[0].recommended).toBe(true);
+  });
+});
+
+describe('POST /api/products – Claude edge cases', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv, ANTHROPIC_API_KEY: 'test-anthropic-key', NAVER_CLIENT_ID: 'id', NAVER_CLIENT_SECRET: 'secret' };
+    mockParse.mockReset();
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    jest.restoreAllMocks();
+  });
+
+  it('falls back to Naver results when Claude refuses', async () => {
+    jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([NAVER_ITEM]));
+    mockParse.mockResolvedValue({ stop_reason: 'refusal', parsed_output: null });
+    const res = await POST(makePostRequest({ query: '노트북' }));
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.reviewSummary.oneLineSummary).toContain('네이버');
+  });
+
+  it('marks AI-only products as estimated when Naver has no results', async () => {
+    jest.spyOn(global, 'fetch').mockResolvedValue(makeNaverResponse([]));
+    mockParse.mockResolvedValue({
+      stop_reason: 'end_turn',
+      parsed_output: {
+        title: '추천',
+        products: [{
+          id: 'a', name: '노트북 A', brand: 'B', price: 100, rating: 4.2, reviewCount: 10,
+          shipping: '무료배송', tags: [], pros: [], cons: [], aiScore: 70, recommended: true,
+        }],
+        comparisonSpecs: [],
+        reviewSummary: { totalReviews: 0, positiveRatio: 0, positiveTags: [], negativeTags: [], oneLineSummary: '' },
+      },
+    });
+    const res = await POST(makePostRequest({ query: '노트북' }));
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.products[0].estimated).toBe(true);
   });
 });
